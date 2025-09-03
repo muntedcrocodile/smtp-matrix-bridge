@@ -44,44 +44,6 @@ class MatrixEmailHandler:
         # Initialize Matrix client
         self.client = nio.AsyncClient(homeserver=self.matrix_home_server, user=self.matrix_username)
 
-    async def find_existing_dm_room(self, user_id):
-        """
-        Find an existing DM room with the specified user by checking account data
-        Returns the room_id if found, None otherwise
-        """
-        try:
-            # Sync to load account data and get room state
-            await self.client.sync()
-            logger.info("Synced with server to get account data and room state")
-
-            # Get direct rooms from account data
-            direct_rooms = self.client.account_data.get('m.direct', {})
-            recipient_localpart = user_id.split(':')[0].lstrip('@')  # Extract username part
-            direct_room_ids = direct_rooms.get(recipient_localpart, [])
-
-            if direct_room_ids:
-                # Use the first (or newest) DM room
-                room_id = direct_room_ids[0]
-                logger.info(f"Found existing DM room {room_id} with user {user_id}")
-
-                # Verify the room still exists and we're a member
-                try:
-                    # Try to get room member state to verify existence
-                    room_members = await self.client.room_members(room_id=room_id)
-                    # Check if we're still in the room
-                    if room_members.room_id:
-                        return room_id
-                    else:
-                        logger.info(f"DM room {room_id} no longer exists or accessible")
-                except Exception as e:
-                    logger.info(f"Could not verify existing DM room {room_id}: {e}")
-
-            logger.info(f"No existing DM room found with user {user_id}")
-            return None
-
-        except Exception as e:
-            logger.error(f"Error finding existing DM room with {user_id}: {e}")
-            return None
 
     async def connect_matrix(self):
         """Connect to Matrix"""
@@ -111,66 +73,67 @@ class MatrixEmailHandler:
         local_part, domain = email_address.split('@', 1)
         return f"@{local_part}:{domain}"
 
-    async def send_to_matrix(self, recipient_matrix_id, subject, body):
+    async def send_to_matrix(self, recipient_matrix_ids, subject, body, sender):
         """
-        Send message to Matrix recipient
+        Send message to Matrix recipients by creating a new room
         """
         try:
             # Ensure we're connected
             if not self.client.access_token:
                 await self.connect_matrix()
 
-            formatted_message = f"**{subject}**\n\n{body}"
+            formatted_message = f"**Email from {sender}**\n\n**Subject:** {subject}\n\n{body}"
 
-            # First, try to create a DM room with the recipient if not already exists
-            dm_room_id = await self.create_or_get_dm_room(recipient_matrix_id)
+            # Create a new room for this email with all recipients
+            email_room_id = await self.create_email_room(recipient_matrix_ids, subject, sender)
 
-            if dm_room_id:
+            if email_room_id:
                 await self.client.room_send(
-                    room_id=dm_room_id,
+                    room_id=email_room_id,
                     message_type="m.room.message",
                     content={
                         "msgtype": "m.text",
                         "body": formatted_message
                     }
                 )
-                logger.info(f"Sent message to Matrix recipient: {recipient_matrix_id} in DM room: {dm_room_id}")
+                logger.info(f"Sent message to Matrix recipients: {recipient_matrix_ids} in room: {email_room_id}")
             else:
-                logger.error(f"Could not create DM room for recipient: {recipient_matrix_id}")
-                raise Exception("Failed to create DM room")
+                logger.error(f"Could not create email room for recipients: {recipient_matrix_ids}")
+                raise Exception("Failed to create email room")
 
         except Exception as e:
             logger.error(f"Failed to send message to Matrix: {e}")
             raise
 
-    async def create_or_get_dm_room(self, user_id):
+    async def create_email_room(self, recipient_matrix_ids, subject, sender):
         """
-        Get existing DM room with the user or create a new one if none exists
-        Always checks server for existing rooms instead of using local cache
+        Create a new Matrix room for the email with all recipients invited
         """
         try:
-            # Check server for existing DM room with this user
-            existing_room_id = await self.find_existing_dm_room(user_id)
-            if existing_room_id:
-                logger.info(f"Using existing DM room {existing_room_id} with user {user_id}")
-                return existing_room_id
+            # Sanitize and truncate subject for room name
+            room_name = subject.replace('\n', ' ').replace('\r', ' ').strip()
+            # Truncate to reasonable length (Matrix allows up to 255, but keep it readable)
+            if len(room_name) > 100:
+                room_name = room_name[:97] + "..."
 
-            # No existing room found, create a new DM
-            logger.info(f"Creating new DM room with user {user_id}")
+            # Create topic with sender and subject
+            if len(subject) > 50:
+                short_subject = subject[:47] + "..."
+            else:
+                short_subject = subject
+            topic = f"Email from {sender} - {short_subject}"
 
-            dm_response = await self.client.room_create(
-                name="Direct Message",  # Optional room name
-                invite=[user_id],  # List of users to invite
-                is_direct=True,  # Marks it as a DM in clients
-                initial_state=[{  # Set room name and add tag
-                    "type": "m.room.canonical_alias",
-                    "state_key": "",
-                    "content": {}
-                }, {
+            logger.info(f"Creating new email room '{room_name}' with recipients {recipient_matrix_ids}")
+
+            room_response = await self.client.room_create(
+                name=room_name,
+                invite=recipient_matrix_ids,  # List of users to invite
+                is_direct=False,  # Not a DM
+                initial_state=[{
                     "type": "m.room.topic",
                     "state_key": "",
                     "content": {
-                        "topic": "Direct Message"
+                        "topic": topic
                     }
                 }, {
                     "type": "m.room.join_rules",
@@ -181,16 +144,16 @@ class MatrixEmailHandler:
                 }]
             )
 
-            if dm_response.room_id:
-                room_id = dm_response.room_id
-                logger.info(f"Created DM room {room_id} with user {user_id}")
+            if room_response.room_id:
+                room_id = room_response.room_id
+                logger.info(f"Created email room {room_id} with name '{room_name}' for recipients {recipient_matrix_ids}")
                 return room_id
             else:
-                logger.error(f"Failed to create DM room: {dm_response}")
+                logger.error(f"Failed to create email room: {room_response}")
                 return None
 
         except Exception as e:
-            logger.error(f"Failed to create DM room with {user_id}: {e}")
+            logger.error(f"Failed to create email room: {e}")
             return None
 
 class SMTPHandler:
@@ -207,6 +170,7 @@ class SMTPHandler:
             # Parse the email
             msg = message_from_bytes(envelope.content)
             subject = msg.get('Subject', 'No Subject')
+            sender = envelope.mail_from or 'Unknown Sender'
             body = ""
 
             # Extract body (support both plain text and HTML)
@@ -218,14 +182,17 @@ class SMTPHandler:
             else:
                 body = msg.get_payload(decode=True).decode('utf-8', errors='ignore')
 
-            # Process each recipient
+            # Collect all recipients in Matrix format
+            recipient_matrix_ids = []
             for recipient_email in envelope.rcpt_tos:
                 if recipient_email:
                     # Convert email to Matrix format
                     recipient_matrix = self.matrix_handler.convert_email_to_matrix(recipient_email.strip())
+                    recipient_matrix_ids.append(recipient_matrix)
 
-                    # Send to Matrix
-                    await self.matrix_handler.send_to_matrix(recipient_matrix, subject, body)
+            # Send to Matrix (creates one room for all recipients)
+            if recipient_matrix_ids:
+                await self.matrix_handler.send_to_matrix(recipient_matrix_ids, subject, body, sender)
 
             # Return success
             return '250 Message accepted for delivery'
