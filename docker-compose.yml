@@ -1,0 +1,29 @@
+version: '3.8'
+
+services:
+  smtp-matrix-bridge:
+    build: .
+    ports:
+      - "2525:2525"
+      - "465:25"   # Optional: SMTPS port
+      - "587:25"   # Optional: SMTP submission port
+    environment:
+      - MATRIX_HOME_SERVER=${MATRIX_HOME_SERVER:-matrix.example.com}
+      - MATRIX_USERNAME=${MATRIX_USERNAME}
+      - MATRIX_PASSWORD=${MATRIX_PASSWORD}
+      - MATRIX_ACCESS_TOKEN=${MATRIX_ACCESS_TOKEN}
+    volumes:
+      - ./logs:/app/logs
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; s=socket.socket(); s.connect(('localhost', 2525)); s.close()"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+    networks:
+      - smtp-network
+
+networks:
+  smtp-network:
+    driver: bridge
